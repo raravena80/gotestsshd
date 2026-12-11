@@ -1,0 +1,6 @@
+workdir/
+cover/
+coverage.out
+*.swp
+.DS_Store
+gotestsshd

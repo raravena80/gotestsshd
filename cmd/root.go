@@ -1,4 +1,4 @@
-// Copyright © 2018 Ricardo Aravena <raravena@branch.io>
+// Copyright © 2018-2026 Ricardo Aravena <raravena80@gmail.com>
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,34 +18,34 @@ import (
 	"fmt"
 	"os"
 
-	homedir "github.com/mitchellh/go-homedir"
 	"github.com/raravena80/gotestsshd/server"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
 
 var (
-	cfgFile     string
-	port        int
-	failMode     string
-	failAfter    int
+	cfgFile   string
+	port      int
+	failMode  string
+	failAfter int
+	Version   = "0.2.0"
 )
 
 // RootCmd Main root command
 var RootCmd = &cobra.Command{
-	Use:   "gotestsshd",
-	Short: "Mini SSH Server for tests",
-	Long: `This is a mini SSH Server for Tests
-`,
+	Use:     "gotestsshd",
+	Short:   "Mini SSH and SCP Server for Go integration tests",
+	Long:    `gotestsshd is a lightweight embeddable SSH and SCP server for testing SSH clients in Go.`,
+	Version: Version,
 	Run: func(cmd *cobra.Command, args []string) {
-		server.Sshd(port, failMode, int32(failAfter))
+		server.Sshd(viper.GetInt("gotestsshd.port"), failMode, int32(failAfter))
 	},
 }
 
-// Execute Main function that start the excution of the root command
+// Execute starts the execution of the root command
 func Execute() {
 	if err := RootCmd.Execute(); err != nil {
-		fmt.Println(err)
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
@@ -54,32 +54,27 @@ func init() {
 	cobra.OnInitialize(initConfig)
 	RootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $HOME/.gotestsshd.yaml)")
 	RootCmd.Flags().IntVarP(&port, "port", "p", 2224, "Port to bind server on")
-	viper.BindPFlag("gotestsshd.port", RootCmd.Flags().Lookup("port"))
+	_ = viper.BindPFlag("gotestsshd.port", RootCmd.Flags().Lookup("port"))
 	RootCmd.Flags().StringVar(&failMode, "fail-mode", "", "Failure mode: 'session', 'pipe', 'start', or 'none' (default)")
 	RootCmd.Flags().IntVar(&failAfter, "fail-after", 0, "Number of connections to accept before failing (0 = fail immediately)")
 }
 
 func initConfig() {
 	if cfgFile != "" {
-		// Use config file from the flag.
 		viper.SetConfigFile(cfgFile)
 	} else {
-		// Find home directory.
-		home, err := homedir.Dir()
+		home, err := os.UserHomeDir()
 		if err != nil {
-			fmt.Println(err)
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-
-		// Search config in home directory with name ".gotestsshd" (without extension).
 		viper.AddConfigPath(home)
 		viper.SetConfigName(".gotestsshd")
 	}
 
-	viper.AutomaticEnv() // read in environment variables that match
+	viper.AutomaticEnv()
 
-	// If a config file is found, read it in.
 	if err := viper.ReadInConfig(); err == nil {
-		fmt.Println("Using config file:", viper.ConfigFileUsed())
+		fmt.Fprintln(os.Stderr, "Using config file:", viper.ConfigFileUsed())
 	}
 }

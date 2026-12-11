@@ -1,4 +1,4 @@
-// Copyright © 2018 Ricardo Aravena <raravena@branch.io>
+// Copyright © 2018-2026 Ricardo Aravena <raravena80@gmail.com>
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,121 +12,186 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package server Main package implementation for the SSH server
+// Package server provides an embeddable SSH and SCP server for Go integration tests.
 package server
 
 import (
 	"fmt"
-	glssh "github.com/gliderlabs/ssh"
-	"golang.org/x/crypto/ssh"
-	"golang.org/x/crypto/ssh/testdata"
 	"io"
+	"net"
 	"os/exec"
 	"regexp"
 	"sync/atomic"
+
+	glssh "github.com/gliderlabs/ssh"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/testdata"
 )
 
 // Failure mode configuration
 var (
-	failMode   string
-	failAfter  int32
+	activeFailMode  string
+	activeFailAfter int32
 	connectionCount int32
 )
 
-// StartServer Function that start the server using public keys for auth
-func StartServer(publicKeys map[string]ssh.PublicKey, port int, failMode string, failAfter int32) {
-	// Store fail mode globally for the session handler
-	failMode = failMode
-	connectionCount = 0
-	if failAfter > 0 {
-		atomic.StoreInt32(&failAfter, failAfter)
-	}
+// DefaultPublicKeys parses and returns the standard golang.org/x/crypto/ssh/testdata public keys.
+func DefaultPublicKeys() (map[string]ssh.PublicKey, error) {
+	n := len(testdata.PEMBytes)
+	testSigners := make(map[string]ssh.Signer, n)
+	testPrivateKeys := make(map[string]interface{}, n)
+	testPublicKeys := make(map[string]ssh.PublicKey, n)
 
-	sshHandler := func(s glssh.Session) {
+	for t, k := range testdata.PEMBytes {
+		var err error
+		testPrivateKeys[t], err = ssh.ParseRawPrivateKey(k)
+		if err != nil {
+			return nil, fmt.Errorf("unable to parse test key %s: %w", t, err)
+		}
+		testSigners[t], err = ssh.NewSignerFromKey(testPrivateKeys[t])
+		if err != nil {
+			return nil, fmt.Errorf("unable to create signer for test key %s: %w", t, err)
+		}
+		testPublicKeys[t] = testSigners[t].PublicKey()
+	}
+	return testPublicKeys, nil
+}
+
+func makeSSHHandler() glssh.Handler {
+	rp := regexp.MustCompile("scp")
+	return func(s glssh.Session) {
 		connNum := atomic.AddInt32(&connectionCount, 1)
 
 		// Check if we should fail at session creation
-		if failMode == "session" {
-			// Fail after specified number of connections
-			currentFailAfter := atomic.LoadInt32(&failAfter)
-			if currentFailAfter > 0 && connNum > currentFailAfter {
-				s.Close()
+		if activeFailMode == "session" {
+			currentFailAfter := atomic.LoadInt32(&activeFailAfter)
+			if currentFailAfter == 0 || connNum > currentFailAfter {
+				_ = s.Close()
 				return
 			}
 		}
 
-		// Handle scp
-		rp := regexp.MustCompile("scp")
-		if rp.MatchString(s.Command()[0]) {
-			// Check if we should fail at pipe creation
-			if failMode == "pipe" {
-				currentFailAfter := atomic.LoadInt32(&failAfter)
-				if currentFailAfter > 0 && connNum > currentFailAfter {
-					return
-				}
-			}
-
-			cmd := exec.Command(s.Command()[0], s.Command()[1:]...)
-
-			// Check if we should fail at command start
-			if failMode == "start" {
-				currentFailAfter := atomic.LoadInt32(&failAfter)
-				if currentFailAfter > 0 && connNum > currentFailAfter {
-					return
-				}
-			}
-
-			f, _ := cmd.StdinPipe()
-			err := cmd.Start()
-			if err != nil {
-				panic(err)
-			}
-			io.Copy(f, s) // stdin
-			f.Close()
-			s.Close()
-			err = cmd.Wait()
+		cmdline := s.Command()
+		if len(cmdline) == 0 {
+			_ = s.Close()
+			return
 		}
-	}
 
-	publicKeyOption := glssh.PublicKeyAuth(func(ctx glssh.Context, key glssh.PublicKey) bool {
+		// Handle scp sink commands
+		if rp.MatchString(cmdline[0]) {
+			if activeFailMode == "pipe" {
+				currentFailAfter := atomic.LoadInt32(&activeFailAfter)
+				if currentFailAfter == 0 || connNum > currentFailAfter {
+					_ = s.Close()
+					return
+				}
+			}
+
+			cmd := exec.Command(cmdline[0], cmdline[1:]...)
+
+			if activeFailMode == "start" {
+				currentFailAfter := atomic.LoadInt32(&activeFailAfter)
+				if currentFailAfter == 0 || connNum > currentFailAfter {
+					_ = s.Close()
+					return
+				}
+			}
+
+			f, err := cmd.StdinPipe()
+			if err != nil {
+				_ = s.Exit(1)
+				return
+			}
+			if err := cmd.Start(); err != nil {
+				_ = f.Close()
+				_ = s.Exit(1)
+				return
+			}
+			_, _ = io.Copy(f, s)
+			_ = f.Close()
+			_ = s.Close()
+			_ = cmd.Wait()
+			return
+		}
+
+		// Standard SSH command echo response for tests
+		if s.PublicKey() != nil {
+			authorizedKey := ssh.MarshalAuthorizedKey(s.PublicKey())
+			_, _ = io.WriteString(s, fmt.Sprintf("public key used by %s:\n", s.User()))
+			_, _ = s.Write(authorizedKey)
+		}
+		_, _ = io.WriteString(s, fmt.Sprintf("Command used %s:\n", cmdline))
+		_ = s.Exit(0)
+	}
+}
+
+func makePublicKeyAuth(publicKeys map[string]ssh.PublicKey) glssh.Option {
+	return glssh.PublicKeyAuth(func(ctx glssh.Context, key glssh.PublicKey) bool {
 		for _, pubk := range publicKeys {
 			if glssh.KeysEqual(key, pubk) {
 				return true
 			}
 		}
-		return false // use glssh.KeysEqual() to compare against known keys
+		return false
 	})
-
-	fmt.Println("starting ssh server for scp tests on port", port, "...")
-	if failMode != "" {
-		fmt.Println("FAIL MODE:", failMode)
-	}
-	panic(glssh.ListenAndServe(":2224", sshHandler, publicKeyOption))
 }
 
-// Sshd Function that begins the server intantiation
-func Sshd(port int, failMode string, failAfter int32) {
-	var (
-		testPrivateKeys map[string]interface{}
-		testSigners     map[string]ssh.Signer
-		testPublicKeys  map[string]ssh.PublicKey
-		err             error
-	)
-	n := len(testdata.PEMBytes)
-	testSigners = make(map[string]ssh.Signer, n)
-	testPrivateKeys = make(map[string]interface{}, n)
-	testPublicKeys = make(map[string]ssh.PublicKey, n)
-
-	for t, k := range testdata.PEMBytes {
-		testPrivateKeys[t], err = ssh.ParseRawPrivateKey(k)
+// StartEphemeral starts an SSH/SCP test server on a random free local port (or the given port)
+// in the background and returns its bound port, a shutdown function, and any error.
+func StartEphemeral(publicKeys map[string]ssh.PublicKey, port int, mode string, after int32) (int, func() error, error) {
+	if publicKeys == nil {
+		var err error
+		publicKeys, err = DefaultPublicKeys()
 		if err != nil {
-			panic(fmt.Sprintf("Unable to parse test key %s: %v", t, err))
+			return 0, nil, err
 		}
-		testSigners[t], err = ssh.NewSignerFromKey(testPrivateKeys[t])
-		if err != nil {
-			panic(fmt.Sprintf("Unable to create signer for test key %s: %v", t, err))
-		}
-		testPublicKeys[t] = testSigners[t].PublicKey()
 	}
-	StartServer(testPublicKeys, port, failMode, failAfter)
+
+	activeFailMode = mode
+	atomic.StoreInt32(&connectionCount, 0)
+	atomic.StoreInt32(&activeFailAfter, after)
+
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return 0, nil, err
+	}
+	boundPort := ln.Addr().(*net.TCPAddr).Port
+
+	srv := &glssh.Server{
+		Addr:    ln.Addr().String(),
+		Handler: makeSSHHandler(),
+	}
+	if err := srv.SetOption(makePublicKeyAuth(publicKeys)); err != nil {
+		_ = ln.Close()
+		return 0, nil, err
+	}
+
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	return boundPort, srv.Close, nil
+}
+
+// StartServer starts the SSH server blocking on the specified port.
+func StartServer(publicKeys map[string]ssh.PublicKey, port int, mode string, after int32) {
+	activeFailMode = mode
+	atomic.StoreInt32(&connectionCount, 0)
+	atomic.StoreInt32(&activeFailAfter, after)
+
+	fmt.Println("starting ssh server for scp tests on port", port, "...")
+	if activeFailMode != "" {
+		fmt.Println("FAIL MODE:", activeFailMode)
+	}
+	addr := fmt.Sprintf(":%d", port)
+	panic(glssh.ListenAndServe(addr, makeSSHHandler(), makePublicKeyAuth(publicKeys)))
+}
+
+// Sshd initializes default test keys and starts the blocking server.
+func Sshd(port int, mode string, after int32) {
+	testPublicKeys, err := DefaultPublicKeys()
+	if err != nil {
+		panic(err)
+	}
+	StartServer(testPublicKeys, port, mode, after)
 }
