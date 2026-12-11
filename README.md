@@ -8,6 +8,16 @@
 - **Built-in `golang.org/x/crypto/ssh/testdata` Keys**: Pre-configured with standard Go `testdata.PEMBytes` (`rsa`, `dsa`, `ecdsa`, `ed25519`) public keys.
 - **Fault Injection Modes (`--fail-mode`, `--fail-after`)**: Simulate connection/session drops (`session`), broken pipes (`pipe`), or command startup failures (`start`) after `N` connections.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    Test["Go Test Suite (ya / sshrunner)"] -->|StartEphemeral| Server["gotestsshd (127.0.0.1:ephemeral)"]
+    Server --> Auth["testdata.PEMBytes PublicKey Auth"]
+    Auth --> Fault["Fault Injector (none | session | pipe | start)"]
+    Fault --> Exec["SSH Command Echo / SCP Sink"]
+```
+
 ## Library Usage (In Go Tests)
 
 ```go
